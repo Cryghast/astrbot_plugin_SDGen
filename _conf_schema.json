@@ -48,6 +48,27 @@
         "hint": "设置为true时启用，开启时，用户发起AI生图请求后，将发送一条消息，内容为送入到Stable diffusion的正面提示词"
     },
 
+    "enable_forward_fold": {
+        "type": "bool",
+        "description": "将生成图片折叠成“转发的聊天记录”",
+        "default": false,
+        "hint": "仅在QQ（OneBot v11 / aiocqhttp 协议端，如 NapCat、Lagrange、go-cqhttp）的群聊生效。开启后一次生成的所有图片会合并成一条“转发的聊天记录”发出，群里只出现一张折叠卡片，点开才展开图片。私聊、其他平台、以及协议端不支持合并转发时，会自动退回逐张直接发图。"
+    },
+
+    "forward_fold_include_prompt": {
+        "type": "bool",
+        "description": "折叠记录的首条显示正面提示词",
+        "default": true,
+        "hint": "开启后，折叠卡片展开的第一条记录是本次送入Stable diffusion的正面提示词，方便回看是什么词出的图。此时在支持折叠的群聊里不会再单独发送一条提示词消息，以免重复。"
+    },
+
+    "forward_fold_nickname": {
+        "type": "string",
+        "description": "折叠记录内每条消息的显示昵称",
+        "default": "SD生图",
+        "hint": "折叠卡片展开后，每条记录左侧显示的名字。留空则使用默认的“SD生图”。"
+    },
+
     "global_prompt_group": {
         "type": "object",
         "description": "全局正负提示词",

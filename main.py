@@ -11,6 +11,15 @@ try:  #由DS harness生成
 except ImportError:  #由DS harness生成
     Reply = None  # 旧版无此组件时，_is_reply_segment退化为类型字符串匹配 #由DS harness生成
 
+try:  # 合并转发组件：Node=聊天记录里的一条消息，Nodes=一整条“转发的聊天记录” #由DS harness生成
+    from astrbot.api.message_components import Node, Nodes
+except ImportError:  # 少数版本未从 api 导出时回退到 core 路径 #由DS harness生成
+    try:
+        from astrbot.core.message.components import Node, Nodes
+    except ImportError:
+        Node = None  # 两者缺失时折叠功能整体降级为直接发图 #由DS harness生成
+        Nodes = None
+
 
 TEMP_PATH = os.path.abspath("data/temp")
 
@@ -263,6 +272,91 @@ class SDGenerator(Star):
         resp = await self._call_sd_api("/sdapi/v1/extra-single-image", payload)
         return resp["image"]
 
+    # 仅这些平台适配器会把 Node / Nodes 组件翻译成合并转发消息（OneBot v11 系，如 NapCat、Lagrange）#由DS harness生成
+    _FOLD_SUPPORT_PLATFORMS = ("aiocqhttp", "onebot", "onebotv11", "onebot_v11")
+
+    def _is_group_message(self, event: AstrMessageEvent) -> bool:
+        """判断事件是否来自群聊。私聊合并转发依赖协议端扩展，默认不在私聊启用。#由DS harness生成"""
+        try:                                   # 1) 优先直接问事件（新版AstrBot提供）
+            if event.get_group_id():
+                return True
+        except Exception:                      # 旧版本可能没有该方法
+            pass
+        try:                                   # 2) 读消息对象的 type 字段（枚举/字符串都兼容）
+            mtype = getattr(getattr(event, "message_obj", None), "type", None)
+            text = f"{getattr(mtype, 'name', '')}{getattr(mtype, 'value', '')}{mtype}".lower()
+            if text:
+                return "group" in text
+        except Exception:
+            pass
+        try:                                   # 3) 用 is_private_chat 反向推断
+            private = getattr(event, "is_private_chat", None)
+            if callable(private):
+                return not bool(private())
+        except Exception:
+            pass
+        return True                            # 判不出来时按群聊尝试，真正失败会整体降级
+
+    def _forward_fold_allowed(self, event: AstrMessageEvent) -> bool:
+        """折叠总开关 + 组件可用 + 群聊 + 平台支持，四个条件都满足才折叠。#由DS harness生成"""
+        if not self.config.get("enable_forward_fold", False):
+            return False
+        if Node is None or Nodes is None:
+            logger.debug("[折叠] 当前AstrBot未提供Node/Nodes组件，已按普通发图处理")
+            return False
+        if not self._is_group_message(event):
+            return False                       # 私聊照常发图
+        try:
+            platform = str(event.get_platform_name() or "").lower()  # 如 aiocqhttp
+        except Exception:
+            platform = ""
+        if platform and platform not in self._FOLD_SUPPORT_PLATFORMS:
+            logger.debug(f"[折叠] 平台{platform}不支持合并转发，已按普通发图处理")
+            return False
+        return True
+
+    def _fold_nickname(self) -> str:
+        """折叠卡片内每条记录的显示昵称，配置留空则回落默认值。#由DS harness生成"""
+        return str(self.config.get("forward_fold_nickname", "") or "").strip() or "SD生图"
+
+    def _build_forward_fold_chain(self, event: AstrMessageEvent, images: list, positive_prompt: str) -> list:
+        """把多张base64图片组装成一条“转发的聊天记录”。#由DS harness生成
+        结构：Nodes([正面提示词文本节点（可选）] + [每张图片一个Node])
+        aiocqhttp适配器遇到Nodes组件会调用 send_group_forward_msg 整条发出。
+        """
+        nickname = self._fold_nickname()
+        try:
+            uin = str(event.get_self_id() or "") or "0"      # 记录左侧的头像/ID
+        except Exception:
+            uin = "0"
+        nodes = []
+        if self.config.get("forward_fold_include_prompt", True) and positive_prompt:
+            nodes.append(Node([Plain(f"正面提示词：{positive_prompt}")], name=nickname, uin=uin))
+        for image_data in images:                            # 每张图一个节点，展开后像一串聊天记录
+            nodes.append(Node([Image.fromBase64(image_data)], name=nickname, uin=uin))
+        return [Nodes(nodes)]
+
+    async def _emit_images(
+        self,
+        event: AstrMessageEvent,
+        images: list,
+        positive_prompt: str,
+        fold_output: bool,
+        verbose: bool
+    ):
+        """先按需图像增强，再按折叠开关输出：一条折叠卡片 or 直接发图。#由DS harness生成"""
+        processed = list(images)
+        if self.config.get("enable_upscale"):
+            if verbose:
+                yield event.plain_result("🖼️ 处理图像阶段，即将结束...")
+            processed = [await self._apply_image_processing(image_data) for image_data in processed]
+
+        if fold_output:
+            yield event.chain_result(self._build_forward_fold_chain(event, processed, positive_prompt))
+            return
+
+        yield event.chain_result([Image.fromBase64(image_data) for image_data in processed])
+
     async def _set_model(self, model_name: str) -> bool:
         """设置图像生成模型，并存入 config"""
         try:
@@ -381,6 +475,8 @@ class SDGenerator(Star):
                     return
 
                 verbose = self.config["verbose"]
+                # [新增] 折叠判定必须在发提示词之前，便于决定是否把提示词放进折叠卡片 #由DS harness生成
+                fold_output = self._forward_fold_allowed(event)
                 if verbose:
                     yield event.plain_result("🖌️ 生成图像阶段，这可能需要一段时间...")
 
@@ -392,8 +488,9 @@ class SDGenerator(Star):
 
                 positive_prompt = self._build_positive_prompt(prompt, generated_prompt)
 
-                #输出正面提示词
-                if self.config.get("enable_show_positive_prompt", False):
+                #输出正面提示词：折叠模式下提示词已作为折叠卡片首节点，不再单独发送以免重复 #由DS harness生成
+                fold_with_prompt_node = fold_output and self.config.get("forward_fold_include_prompt", True)
+                if self.config.get("enable_show_positive_prompt", False) and not fold_with_prompt_node:
                     yield event.plain_result(f"正面提示词：{positive_prompt}")
 
                 # 生成图像
@@ -403,39 +500,15 @@ class SDGenerator(Star):
 
                 images = response["images"]
 
-                if len(images) == 1:
-
-                    image_data = response["images"][0]
-
-                    image_bytes = base64.b64decode(image_data)
-                    image = base64.b64encode(image_bytes).decode("utf-8")
-
-                    # 图像处理
-                    if self.config.get("enable_upscale"):
-                        if verbose:
-                            yield event.plain_result("🖼️ 处理图像阶段，即将结束...")
-                        image = await self._apply_image_processing(image)
-
-                    yield event.chain_result([Image.fromBase64(image)])
-                else:
-                    chain = []
-
-                    if self.config.get("enable_upscale") and verbose:
-                        yield event.plain_result("🖼️ 处理图像阶段，即将结束...")
-
-                    for image_data in images:
-                        image_bytes = base64.b64decode(image_data)
-                        image = base64.b64encode(image_bytes).decode("utf-8")
-
-                        # 图像处理
-                        if self.config.get("enable_upscale"):
-                            image = await self._apply_image_processing(image)
-
-                        # 添加到链对象
-                        chain.append(Image.fromBase64(image))
-
-                    # 将链式结果发送给事件
-                    yield event.chain_result(chain)
+                # [修改] 单图/多图统一走 _emit_images：内部按需增强，再决定折叠成聊天记录或直接发图 #由DS harness生成
+                async for result in self._emit_images(
+                    event,
+                    images,
+                    positive_prompt,
+                    fold_output,
+                    verbose
+                ):
+                    yield result
 
                 if verbose:
                     yield event.plain_result("✅ 图像生成成功")
@@ -701,6 +774,7 @@ class SDGenerator(Star):
             upscale = self.config.get("enable_upscale", False)  # 图像增强模式
             show_positive_prompt = self.config.get("enable_show_positive_prompt", False)  # 是否显示正面提示词
             generate_prompt = self.config.get("enable_generate_prompt", False)  # 是否启用生成提示词
+            forward_fold = self.config.get("enable_forward_fold", False)  # 是否折叠为“转发的聊天记录” #由DS harness生成
 
             conf_message = (
                 f"⚙️  图像生成参数:\n{gen_params}\n\n"
@@ -720,7 +794,8 @@ class SDGenerator(Star):
                 f"📢  详细输出模式: {'开启' if verbose else '关闭'}\n\n"
                 f"🔧  图像增强模式: {'开启' if upscale else '关闭'}\n\n"
                 f"📝  正面提示词显示: {'开启' if show_positive_prompt else '关闭'}\n\n"
-                f"🤖  提示词生成模式: {'开启' if generate_prompt else '关闭'}"
+                f"🤖  提示词生成模式: {'开启' if generate_prompt else '关闭'}\n\n"
+                f"📚  图片折叠模式: {'开启（QQ群聊生效）' if forward_fold else '关闭'}"
             )
 
             yield event.plain_result(conf_message)
